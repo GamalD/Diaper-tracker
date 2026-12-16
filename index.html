@@ -996,7 +996,7 @@
           </div>
         </div>
 
-        <!-- SLEEP FIELDS (WITH INTERACTIVE "BABY JUST SLEPT" DEFAULT CHECKBOX + FORWARD/BACKWARD TIME CALCULATION) -->
+        <!-- SLEEP FIELDS -->
         <div id="sleepFields" class="space-y-3.5 hidden">
           <label class="block text-xs font-bold text-slate-700">Sleep Type</label>
           <div class="grid grid-cols-2 gap-2">
@@ -1055,7 +1055,7 @@
               </div>
               <input type="hidden" id="sleepDurationInput" value="45">
 
-              <!-- Quick nap presets (calculates forward from Start Time when ticked, or from Start/End manually) -->
+              <!-- Quick nap presets -->
               <div class="flex items-center gap-1">
                 <button type="button" onclick="adjustSleepWindowMins(30)" class="px-2 py-1 bg-indigo-50 hover:bg-indigo-100 rounded-lg text-[10px] font-bold text-indigo-700 border border-indigo-200">30m</button>
                 <button type="button" onclick="adjustSleepWindowMins(45)" class="px-2 py-1 bg-indigo-50 hover:bg-indigo-100 rounded-lg text-[10px] font-bold text-indigo-700 border border-indigo-200">45m</button>
@@ -1240,8 +1240,18 @@
       { id: 'm_12m_4', band: '40-52w', bandLabel: 'Weeks 40–52 (1 Year)', title: 'First Meaningful Word', desc: 'Says "mama", "dada", or another specific word to call someone', domain: 'Speech & Language' }
     ];
 
-    /* Web Cryptography: AES-GCM 256-bit encryption */
+    /* -------------------------------------------------------------
+       HIGH-SPEED CRYPTO KEY CACHE (Eliminates startup CPU bottleneck)
+       ------------------------------------------------------------- */
+    let cachedCryptoKey = null;
+    let cachedPassphrase = null;
+
     async function deriveCryptoKey(passphrase) {
+      const normalized = passphrase.toUpperCase();
+      if (cachedCryptoKey && cachedPassphrase === normalized) {
+        return cachedCryptoKey;
+      }
+
       const enc = new TextEncoder();
       const keyMaterial = await crypto.subtle.importKey(
         "raw",
@@ -1250,8 +1260,8 @@
         false,
         ["deriveKey"]
       );
-      const salt = enc.encode("BabyNest-Secure-Salt-" + passphrase.toUpperCase());
-      return await crypto.subtle.deriveKey(
+      const salt = enc.encode("BabyNest-Secure-Salt-" + normalized);
+      cachedCryptoKey = await crypto.subtle.deriveKey(
         {
           name: "PBKDF2",
           salt: salt,
@@ -1263,6 +1273,8 @@
         false,
         ["encrypt", "decrypt"]
       );
+      cachedPassphrase = normalized;
+      return cachedCryptoKey;
     }
 
     async function encryptPayload(plainTextObj, passphrase) {
@@ -1306,6 +1318,41 @@
         return JSON.parse(dec.decode(decryptedBuffer));
       } catch (err) {
         return null;
+      }
+    }
+
+    /* -------------------------------------------------------------
+       INSTANT LOCAL CACHE BOOTSTRAPPING (Zero-Delay App Launch)
+       ------------------------------------------------------------- */
+    function saveLogsToLocalCache() {
+      try {
+        localStorage.setItem(`babynest_logs_cache_${currentRoomCode}`, JSON.stringify(allLogs));
+      } catch (e) {}
+    }
+
+    function loadLogsFromLocalCache() {
+      try {
+        const raw = localStorage.getItem(`babynest_logs_cache_${currentRoomCode}`);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            allLogs = parsed;
+            allLogs.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
+            renderAll();
+          }
+        }
+      } catch (e) {}
+    }
+
+    function setSyncStatus(state) {
+      const badge = document.getElementById('syncStatusBadge');
+      if (!badge) return;
+      if (state === 'syncing') {
+        badge.className = "inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200";
+        badge.innerHTML = `<i class="fa-solid fa-rotate fa-spin text-[9px]"></i> Syncing`;
+      } else {
+        badge.className = "inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full bg-teal-50 text-teal-700 border border-teal-200";
+        badge.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-teal-500 pulse-dot"></span> Live Sync`;
       }
     }
 
@@ -1380,7 +1427,6 @@
         startInput.classList.add('bg-indigo-50/70', 'border-indigo-300');
         if (notice) notice.classList.remove('hidden');
 
-        // Calculate end time forward using current duration preset
         const currentMins = parseInt(document.getElementById('sleepDurationInput').value, 10) || 45;
         const endDt = new Date(now.getTime() + currentMins * 60000);
         endInput.value = formatToLocalISO(endDt);
@@ -1446,13 +1492,11 @@
       const endInput = document.getElementById('sleepEndInput');
 
       if (isJustSlept) {
-        // Ticked: Baby just slept. Lock start time to Now, calculate End time forward.
         const now = new Date();
         startInput.value = formatToLocalISO(now);
         const calculatedEnd = new Date(now.getTime() + mins * 60000);
         endInput.value = formatToLocalISO(calculatedEnd);
       } else {
-        // Unticked: Calculate forward from entered Fell Asleep (Start) time
         let startDt = startInput.value ? new Date(startInput.value) : new Date();
         if (isNaN(startDt.getTime())) {
           startDt = new Date();
@@ -1576,9 +1620,7 @@
             updateTimerButtonUI();
           }
         }
-      } catch (e) {
-        console.warn("Could not restore timer", e);
-      }
+      } catch (e) {}
     }
 
     window.toggleNursingTimer = function() {
@@ -1652,9 +1694,7 @@
         currentUrl.searchParams.set('room', currentRoomCode);
         window.history.replaceState({}, '', currentUrl.toString());
       }
-    } catch (e) {
-      console.warn("Could not update URL", e);
-    }
+    } catch (e) {}
 
     const myFirebaseConfig = {
       apiKey: "AIzaSyD6mCRpMYkCwcyksPOrRASeyK51Mt54n3M",
@@ -1666,6 +1706,18 @@
     };
 
     async function initFirebase() {
+      // 1. Immediately paint from local device cache (0ms latency)
+      loadLogsFromLocalCache();
+      loadDoctorNotesLocally();
+      loadBabyBirthDate();
+      loadMilestonesLocally();
+      updateHeaderDisplay();
+      restoreTimerState();
+
+      // 2. Pre-warm the crypto key in parallel with Firebase auth
+      deriveCryptoKey(currentRoomCode);
+      setSyncStatus('syncing');
+
       try {
         const configSource = (typeof __firebase_config !== 'undefined' && __firebase_config)
           ? JSON.parse(__firebase_config)
@@ -1685,19 +1737,16 @@
         }
       } catch (err) {
         console.warn("Firebase Auth / Init fallback:", err);
+        setSyncStatus('live');
       }
 
-      loadBabyBirthDate();
-      loadMilestonesLocally();
-      updateHeaderDisplay();
       listenForLogs();
       listenForDoctorNotes();
       listenForMilestonesCloud();
-      restoreTimerState();
     }
 
     /* -------------------------------------------------------------
-       FIRESTORE REAL-TIME LISTENERS
+       FIRESTORE REAL-TIME LISTENERS (OPTIMIZED PARALLEL DECRYPTION)
        ------------------------------------------------------------- */
     function listenForLogs() {
       if (unsubscribeSnapshot) {
@@ -1706,43 +1755,47 @@
 
       if (!db || !currentUser) {
         renderAll();
+        setSyncStatus('live');
         return;
       }
 
       const logsRef = collection(db, 'artifacts', appId, 'public', 'data', 'baby_activities');
 
       unsubscribeSnapshot = onSnapshot(logsRef, async (snapshot) => {
-        const rawDocs = [];
-        snapshot.forEach(docSnap => {
-          rawDocs.push({
-            id: docSnap.id,
-            ...docSnap.data()
-          });
-        });
+        setSyncStatus('syncing');
+        const roomPrefix = currentRoomCode.toUpperCase();
+        const decryptPromises = [];
 
-        const decryptedLogs = [];
-        for (const item of rawDocs) {
-          if ((item.roomCode || '').toUpperCase() === currentRoomCode.toUpperCase()) {
+        snapshot.forEach(docSnap => {
+          const item = { id: docSnap.id, ...docSnap.data() };
+          if ((item.roomCode || '').toUpperCase() === roomPrefix && !docSnap.id.startsWith('milestones_') && !docSnap.id.startsWith('meta_')) {
             if (item.encryptedPayload) {
-              const decrypted = await decryptPayload(item.encryptedPayload, currentRoomCode);
-              if (decrypted) {
-                decryptedLogs.push({
-                  id: item.id,
-                  ...decrypted,
-                  timestamp: item.timestamp || decrypted.timestamp
-                });
-              }
+              decryptPromises.push(
+                decryptPayload(item.encryptedPayload, currentRoomCode).then(decrypted => {
+                  if (!decrypted) return null;
+                  return {
+                    id: item.id,
+                    ...decrypted,
+                    timestamp: item.timestamp || decrypted.timestamp
+                  };
+                })
+              );
             } else {
-              decryptedLogs.push(item);
+              decryptPromises.push(Promise.resolve(item));
             }
           }
-        }
+        });
 
-        allLogs = decryptedLogs;
+        const results = await Promise.all(decryptPromises);
+        allLogs = results.filter(Boolean);
         allLogs.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
+        
+        saveLogsToLocalCache();
         renderAll();
+        setSyncStatus('live');
       }, (error) => {
         console.error("Firestore sync error:", error);
+        setSyncStatus('live');
       });
     }
 
@@ -1759,39 +1812,38 @@
       const notesRef = collection(db, 'artifacts', appId, 'public', 'data', 'baby_doctor_notes');
 
       unsubscribeDoctorSnapshot = onSnapshot(notesRef, async (snapshot) => {
-        const rawDocs = [];
-        snapshot.forEach(docSnap => {
-          rawDocs.push({
-            id: docSnap.id,
-            ...docSnap.data()
-          });
-        });
+        const roomPrefix = currentRoomCode.toUpperCase();
+        const decryptPromises = [];
 
-        const decryptedNotes = [];
-        for (const item of rawDocs) {
-          if ((item.roomCode || '').toUpperCase() === currentRoomCode.toUpperCase()) {
+        snapshot.forEach(docSnap => {
+          const item = { id: docSnap.id, ...docSnap.data() };
+          if ((item.roomCode || '').toUpperCase() === roomPrefix) {
             if (item.encryptedPayload) {
-              const decrypted = await decryptPayload(item.encryptedPayload, currentRoomCode);
-              if (decrypted) {
-                decryptedNotes.push({
-                  id: item.id,
-                  ...decrypted,
-                  timestamp: item.timestamp || decrypted.timestamp
-                });
-              }
+              decryptPromises.push(
+                decryptPayload(item.encryptedPayload, currentRoomCode).then(decrypted => {
+                  if (!decrypted) return null;
+                  return {
+                    id: item.id,
+                    ...decrypted,
+                    timestamp: item.timestamp || decrypted.timestamp
+                  };
+                })
+              );
             } else {
-              decryptedNotes.push(item);
+              decryptPromises.push(Promise.resolve(item));
             }
           }
-        }
+        });
 
-        allDoctorNotes = decryptedNotes;
+        const results = await Promise.all(decryptPromises);
+        allDoctorNotes = results.filter(Boolean);
         allDoctorNotes.sort((a, b) => {
           if (a.priority === 'High' && b.priority !== 'High') return -1;
           if (b.priority === 'High' && a.priority !== 'High') return 1;
           return new Date(b.timestamp || b.createdAt) - new Date(a.timestamp || a.createdAt);
         });
 
+        saveDoctorNotesLocally();
         updateDoctorBadge();
         renderDoctorNotes();
       }, (error) => {
@@ -1839,9 +1891,7 @@
           const payload = await encryptPayload({ birthDate: babyBirthDate }, currentRoomCode);
           await setDoc(docRef, { roomCode: currentRoomCode, encryptedPayload: payload, updatedAt: new Date().toISOString() }, { merge: true });
         }
-      } catch (err) {
-        console.warn("Could not sync birthdate to cloud:", err);
-      }
+      } catch (err) {}
     };
 
     function updateBabyAgeDisplay() {
@@ -1909,18 +1959,14 @@
           achievedMilestones = JSON.parse(raw);
           updateMilestoneProgress();
         }
-      } catch (e) {
-        console.warn("Could not load local milestones", e);
-      }
+      } catch (e) {}
     }
 
     function saveMilestonesLocally() {
       try {
         localStorage.setItem(`babynest_milestones_${currentRoomCode}`, JSON.stringify(achievedMilestones));
         updateMilestoneProgress();
-      } catch (e) {
-        console.warn("Could not save local milestones", e);
-      }
+      } catch (e) {}
     }
 
     function updateMilestoneProgress() {
@@ -1966,9 +2012,7 @@
             updatedAt: new Date().toISOString()
           }, { merge: true });
         }
-      } catch (err) {
-        console.warn("Firestore milestone sync warning:", err);
-      }
+      } catch (err) {}
     };
 
     function listenForMilestonesCloud() {
@@ -1986,7 +2030,7 @@
             }
           }
         }
-      }, (err) => console.warn("Milestone listener error:", err));
+      }, () => {});
     }
 
     function renderMilestones() {
@@ -2072,9 +2116,7 @@
     function saveDoctorNotesLocally() {
       try {
         localStorage.setItem(`babynest_doc_notes_${currentRoomCode}`, JSON.stringify(allDoctorNotes));
-      } catch (e) {
-        console.warn("Could not save doctor notes locally", e);
-      }
+      } catch (e) {}
     }
 
     function loadDoctorNotesLocally() {
@@ -2085,9 +2127,7 @@
           updateDoctorBadge();
           renderDoctorNotes();
         }
-      } catch (e) {
-        console.warn("Could not load local doctor notes", e);
-      }
+      } catch (e) {}
     }
 
     window.openDoctorNoteModal = function(existingItem = null) {
@@ -2179,9 +2219,7 @@
               const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'baby_doctor_notes', editId);
               await setDoc(docRef, docToStore, { merge: true });
               savedToFirestore = true;
-            } catch (fireErr) {
-              console.warn("Firestore save failed, saving note locally:", fireErr);
-            }
+            } catch (fireErr) {}
           }
           const idx = allDoctorNotes.findIndex(n => n.id === editId);
           if (idx !== -1) {
@@ -2198,7 +2236,6 @@
               noteData.id = newDoc.id;
               savedToFirestore = true;
             } catch (fireErr) {
-              console.warn("Firestore save failed, saving note locally:", fireErr);
               noteData.id = 'doc_' + Date.now();
             }
           } else {
@@ -2213,7 +2250,6 @@
 
         closeDoctorNoteModal();
       } catch (err) {
-        console.error("Doctor note handling error:", err);
         noteData.id = editId || ('doc_' + Date.now());
         const idx = allDoctorNotes.findIndex(n => n.id === noteData.id);
         if (idx !== -1) {
@@ -2257,9 +2293,7 @@
         }
 
         showToast(newAnsweredStatus ? "Marked as discussed" : "Marked as pending", "info");
-      } catch (err) {
-        console.warn("Cloud status update failed, kept locally:", err);
-      }
+      } catch (err) {}
     };
 
     window.deleteDoctorNote = async function(id) {
@@ -2274,9 +2308,7 @@
           await deleteDoc(docRef);
         }
         showToast("Note removed", "info");
-      } catch (err) {
-        console.warn("Delete cloud error:", err);
-      }
+      } catch (err) {}
     };
 
     window.editDoctorNote = function(id) {
@@ -2413,7 +2445,7 @@
       e.preventDefault();
       const saveBtn = document.getElementById('saveLogBtn');
       saveBtn.disabled = true;
-      saveBtn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Encrypting...`;
+      saveBtn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Saving...`;
 
       const type = document.getElementById('entryTypeInput').value;
       const notes = document.getElementById('entryNotesInput').value.trim();
@@ -2497,6 +2529,7 @@
             const index = allLogs.findIndex(l => l.id === editId);
             if (index !== -1) {
               allLogs[index] = { ...allLogs[index], ...sensitiveLogData, id: editId };
+              saveLogsToLocalCache();
               renderAll();
             }
           }
@@ -2508,6 +2541,7 @@
           } else {
             sensitiveLogData.id = 'temp_' + Date.now();
             allLogs.unshift(sensitiveLogData);
+            saveLogsToLocalCache();
             renderAll();
           }
           showToast(`Logged by ${currentParentRole}!`, "success");
@@ -2541,6 +2575,7 @@
           await deleteDoc(docRef);
         } else {
           allLogs = allLogs.filter(item => item.id !== id);
+          saveLogsToLocalCache();
           renderAll();
         }
         showToast("Entry removed", "info");
@@ -3304,7 +3339,6 @@
           document.getElementById('sleepStartInput').value = formatToLocalISO(sDate);
           document.getElementById('sleepEndInput').value = formatToLocalISO(eDate);
         } else {
-          // Default: Tick "Baby just slept" on new logs for fast forward-calculations
           sleptCheckbox.checked = true;
           window.handleJustSleptToggle(true, true);
         }
@@ -3398,6 +3432,8 @@
       const input = document.getElementById('roomCodeInput');
       const newRoom = input.value.trim().toUpperCase() || 'BABYMARIAM';
       currentRoomCode = newRoom;
+      cachedCryptoKey = null;
+      cachedPassphrase = null;
       localStorage.setItem('babynest_room', newRoom);
       sessionStorage.setItem('babynest_room', newRoom);
 
@@ -3405,11 +3441,10 @@
         const newUrl = new URL(window.location.href);
         newUrl.searchParams.set('room', newRoom);
         window.history.replaceState({}, '', newUrl.toString());
-      } catch (e) {
-        console.warn("Could not update URL", e);
-      }
+      } catch (e) {}
 
       updateHeaderDisplay();
+      loadLogsFromLocalCache();
       loadBabyBirthDate();
       loadMilestonesLocally();
       listenForLogs();
